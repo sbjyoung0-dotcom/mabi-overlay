@@ -1,12 +1,14 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { interpretAlterResult, addAutoSpent, createAlterQueue, shouldCollect, WINGS_PER_CALL } = require('../main/alter-queue');
+const { interpretAlterResult, addAutoSpent, createAlterQueue, shouldCollect } = require('../main/alter-queue');
+const { WINGS_PER_CALL } = require('../shared/job-kinds');
 const { createCli } = require('../main/cli');
 const { createLock, PRIORITY } = require('../main/cli-lock');
 const { groupWorks } = require('../main/altering');
 const { createFakeSpawn } = require('./helpers/fake-spawn');
 const { createMemoryConfig } = require('./helpers/memory-config');
+const { TEXT } = require('../shared/messages');
 
 const accepted = (body) => ({ stdout: JSON.stringify({ status: 'accepted', body }) });
 const rejected = (body) => ({ stdout: JSON.stringify({ status: 'rejected', body }) });
@@ -26,7 +28,7 @@ function setup(responses, cfg, opts = {}) {
 
 test('interpretAlterResult: started/rejected/body.error', () => {
   assert.deepEqual(interpretAlterResult({ ok: true, body: { result: 'started', cost: 'c' } }), { ok: true, result: 'started', cost: 'c', collected: undefined });
-  assert.equal(interpretAlterResult({ ok: false, kind: 'rejected', error: 'not_enough_ingredient' }).message, '재료 부족');
+  assert.equal(interpretAlterResult({ ok: false, kind: 'rejected', error: 'not_enough_ingredient' }).message, TEXT.not_enough_ingredient);
   assert.equal(interpretAlterResult({ ok: true, body: { error: 'blocked', kind: 'Dialog' } }).reason, 'blocked');
 });
 
@@ -50,7 +52,7 @@ test('enqueue: 2건째 거부되면 멈춘다', async () => {
   const { q, calls } = setup([started, rejected({ error: 'not_enough_ingredient' })]);
   const s = await q.enqueue({ displayName: '상급 가죽', count: 5 });
   assert.equal(calls.length, 2);
-  assert.equal(s.registered, 1); assert.equal(s.stoppedReason, 'not_enough_ingredient'); assert.equal(s.stoppedMessage, '재료 부족');
+  assert.equal(s.registered, 1); assert.equal(s.stoppedReason, 'not_enough_ingredient'); assert.equal(s.stoppedMessage, TEXT.not_enough_ingredient);
 });
 
 test('auto: 켜진 즐겨찾기의 완료 건을 수령하고 같은 수만큼 재등록', async () => {
@@ -62,7 +64,8 @@ test('auto: 켜진 즐겨찾기의 완료 건을 수령하고 같은 수만큼 �
   await q.handleWorksUpdate(update([work('상급 가죽', '가죽 가공 시설', true), work('상급 가죽', '가죽 가공 시설', true), work('상급 가죽', '가죽 가공 시설', false)]));
   assert.deepEqual(calls.map((c) => c.command), ['complete_altering_work', 'execute_altering', 'execute_altering']);
   assert.equal(config.get().autoSpentWings.amount, 2 * WINGS_PER_CALL);
-  assert.deepEqual(events.map((e) => e.type), ['collecting', 'requeued', 'requeued']);
+  assert.deepEqual(events.map((e) => e.type), ['collecting', 'requeued', 'requeued', 'finished']);
+  assert.deepEqual(events.at(-1), { type: 'finished', collected: 2, requeued: 2, problems: [], autoPaused: false });
 });
 
 test('auto: 한 시설에 즐겨찾기 2종이 완료되면 수령은 시설당 1회, 아이템별로 순서대로 재등록', async () => {
@@ -119,13 +122,26 @@ test('auto: 실패하면 60초 대기, 3회 연속이면 토글 해제', async (
   );
   const u = update([work('상급 가죽', '가죽 가공 시설', true)]);
   await q.handleWorksUpdate(u);
-  assert.equal(events.at(-1).type, 'paused');
+  assert.equal(events.at(-2).type, 'paused');
+  assert.deepEqual(events.at(-1).problems, [{ displayName: '상급 가죽', message: TEXT.not_enough_ingredient, disabled: false }]);
   await q.handleWorksUpdate(u);            // 60초 안 지남 → 건너뜀
   assert.equal(calls.length, 2);
   t += 61_000; await q.handleWorksUpdate(u);
   t += 61_000; await q.handleWorksUpdate(u);
-  assert.equal(events.at(-1).type, 'disabled');
+  assert.equal(events.at(-2).type, 'disabled');
+  assert.equal(events.at(-1).problems[0].disabled, true);
   assert.equal(config.get().alterFavorites[0].autoRequeue, false);
+});
+
+test('auto: 던전 안이거나 창이 열려 있어 못 받은 것은 몇 번이든 세지 않는다', async () => {
+  for (const reason of ['not_in_field', 'blocked', 'loading']) {
+    let t = 1_000_000;
+    const { q, calls, config, events } = setup([rejected({ error: reason })], { alterFavorites: [{ displayName: '상급 가죽', count: 6, autoRequeue: true }] }, { now: () => t });
+    for (let i = 0; i < 5; i++) { await q.handleWorksUpdate(update([work('상급 가죽', '가죽 가공 시설', true)])); t += 61_000; }
+    assert.equal(calls.length, 5, reason);
+    assert.equal(events.at(-1).problems[0].disabled, false);
+    assert.equal(config.get().alterFavorites[0].autoRequeue, true);
+  }
 });
 
 test('shouldCollect: threshold 미달이면서 아직 완료될 게 남아있으면 false, 그 외엔 true', () => {
@@ -220,9 +236,9 @@ test('queue_full은 한글로 알리고, 자동 재가공을 실패로 세지 �
   );
   const u = update([work('목재', '목재 가공 시설', true)]);
   await q.handleWorksUpdate(u);
-  const last = events.at(-1);
+  const last = events.at(-2);
   assert.equal(last.type, 'skipped');
-  assert.match(last.message, /큐가 가득/);
+  assert.equal(last.message, TEXT.queue_full);
   assert.doesNotMatch(last.message, /[A-Za-z]{6,}/);      // 영어 원문이 새어나오지 않는다
   assert.equal(config.get().alterFavorites[0].autoRequeue, true);  // 꺼지지 않는다
 
@@ -238,4 +254,73 @@ test('모르는 오류 코드도 영어 원문 대신 한글로 보여준다', (
   assert.equal(it.ok, false);
   assert.match(it.message, /brand_new_code/);
   assert.doesNotMatch(it.message, /English sentence/);
+});
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+test('가는 길에 게임에서 멈추면(stopped_by_user) 맡긴 것으로 세지 않는다', async () => {
+  const { q, calls } = setup([accepted({ result: 'stopped_by_user' })]);
+  const s = await q.enqueue({ displayName: '목재', count: 3 });
+  assert.equal(s.registered, 0);
+  assert.equal(s.stoppedReason, 'stopped_by_user');
+  assert.equal(calls.length, 1);
+});
+
+test('collect: 받는 동안과 끝난 뒤를 알린다', async () => {
+  const seen = [];
+  const { q, calls } = setup([accepted({ collected: 2 })], {}, { onCollect: (p) => seen.push(p) });
+  const r = await q.collect({ displayName: '상급 가죽' });
+  assert.equal(calls[0].command, 'complete_altering_work');
+  assert.equal(r.collected, 2);
+  assert.deepEqual(seen.map((p) => p.running), [true, false]);
+});
+
+test('stop: 맡기던 중이면 지금 것까지만 하고 더 맡기지 않는다', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { q, calls } = setup((command) => (command === 'execute_altering'
+    ? { ...started, wait: gate }
+    : rejected({ error: 'invalid_state' })));
+  const p = q.enqueue({ displayName: '목재', count: 5 });
+  await tick();
+  assert.equal(q.isRunning(), true);
+  assert.equal(await q.stop(), false); // 게임이 거절해도
+  release();
+  const s = await p;
+  assert.deepEqual([s.registered, s.stoppedReason], [1, 'user_stop']); // 다음 것은 시작하지 않는다
+  assert.deepEqual(calls.map((c) => c.command), ['execute_altering', 'stop_action']);
+  assert.equal(q.isRunning(), false);
+});
+
+test('auto: 게임에서 직접 멈추면 자동을 쉬어서 캐릭터가 다시 움직이지 않게 한다', async () => {
+  const { q, calls, config, events } = setup(
+    [accepted({ result: 'stopped_by_user' })],
+    { alterFavorites: [{ displayName: '목재', count: 3, autoRequeue: true, collectThreshold: 1 }] },
+  );
+  const u = update([work('목재', '목재 가공 시설', true)]);
+  await q.handleWorksUpdate(u);
+  assert.equal(calls.length, 1);
+  assert.equal(events.at(-1).autoPaused, true);
+  assert.equal(config.get().alterFavorites[0].autoRequeue, true); // 설정은 그대로, 잠깐 쉬는 것뿐
+  await q.handleWorksUpdate(u);
+  assert.equal(calls.length, 1);
+  q.pauseAuto(false);
+  await q.handleWorksUpdate(u);
+  assert.equal(calls.length, 2);
+});
+
+test('auto: 멈추기를 누르면 남은 것을 맡기지 않고 자동을 쉰다', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { q, calls, events } = setup(
+    (command) => (command === 'complete_altering_work' ? { ...accepted({ collected: 3 }), wait: gate } : accepted({})),
+    { alterFavorites: [{ displayName: '목재', count: 3, autoRequeue: true, collectThreshold: 1 }] },
+  );
+  const p = q.handleWorksUpdate(update([work('목재', '목재 가공 시설', true), work('목재', '목재 가공 시설', true)]));
+  await tick();
+  await q.stop();
+  release();
+  await p;
+  assert.deepEqual(calls.map((c) => c.command), ['complete_altering_work', 'stop_action']);
+  assert.deepEqual(events.at(-1), { type: 'finished', collected: 3, requeued: 0, problems: [], autoPaused: true });
 });

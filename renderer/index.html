@@ -1,69 +1,63 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="ko" data-theme="dark" data-size="normal">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'">
   <title>mabi-overlay</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/controls.css">
+  <link rel="stylesheet" href="css/pages.css">
 </head>
 <body>
-  <div id="clickthrough-banner" class="hidden">F8 완전 관통 모드 — 다시 F8로 해제</div>
+  <!-- .hit: 이 사각형 위에서만 클릭을 받는다. 나머지는 모두 게임으로 간다. -->
+  <div id="window" class="hit" hidden>
+    <div class="app">
+      <header class="bar" data-drag>
+        <h1 id="page-title"></h1>
+        <button id="btn-small" class="bar-btn" title="작은 막대로 줄이기"></button>
+        <button id="btn-hide" class="bar-btn" title="화면에서 숨기기"></button>
+      </header>
+      <main id="pages"></main>
+      <nav id="tabs"></nav>
+      <div id="sheets"></div>
+      <div id="toasts" aria-live="polite"></div>
+    </div>
+  </div>
 
-  <section class="widget" id="w-altering" data-widget="altering">
-    <header class="widget-header">
-      <span class="title">가공 현황</span>
-      <span id="badge-collectable" class="badge hidden"></span>
-      <span id="badge-conn" class="badge badge-warn hidden"></span>
-      <span class="spacer"></span>
-      <button id="btn-auto" class="icon-btn" title="자동 재가공 일시정지/재개">🔁<span id="auto-count"></span></button>
-      <button id="btn-layout" class="icon-btn" title="1행/2행 전환">▤</button>
-      <button id="btn-lock" class="icon-btn" title="위치 잠금/이동">🔒</button>
-      <button id="btn-items" class="icon-btn" title="아이템 찾기">🔍</button>
-      <button id="btn-settings" class="icon-btn" title="설정">⚙</button>
-      <button id="btn-hide" class="icon-btn" title="숨기기 (트레이 아이콘을 클릭하면 다시 보입니다)">🙈</button>
-      <button id="btn-quit" class="icon-btn" title="종료">✕</button>
-    </header>
-    <div id="altering-body" class="facility-grid rows-2"></div>
-    <div id="altering-msg" class="msg hidden"></div>
-  </section>
+  <div id="pill" class="hit" data-drag hidden></div>
 
-  <section class="widget" id="w-gather" data-widget="gather">
-    <header class="widget-header"><span class="title">채집</span><span class="spacer"></span><span id="gather-status" class="sub"></span></header>
-    <div id="gather-buttons" class="btn-row"></div>
-    <div id="gather-progress" class="progress hidden"></div>
-  </section>
-
-  <section class="widget" id="w-alter" data-widget="alter">
-    <header class="widget-header"><span class="title">가공 등록</span><span class="spacer"></span><span id="alter-status" class="sub"></span></header>
-    <div id="alter-buttons" class="btn-row"></div>
-    <div id="alter-progress" class="progress hidden"></div>
-  </section>
-
-  <section class="widget" id="w-craft" data-widget="craft">
-    <header class="widget-header"><span class="title">제작</span><span class="spacer"></span><span id="craft-status" class="sub"></span></header>
-    <div id="craft-buttons" class="btn-row"></div>
-    <div id="craft-progress" class="progress hidden"></div>
-  </section>
-
-  <section class="widget modal hidden" id="items" data-widget="items">
-    <header class="widget-header"><span class="title">아이템 찾기</span><span class="spacer"></span><button id="btn-items-close" class="icon-btn">✕</button></header>
-    <div id="items-body"></div>
-  </section>
-
-  <section class="widget modal hidden" id="settings" data-widget="settings">
-    <header class="widget-header"><span class="title">설정</span><span class="spacer"></span><button id="btn-settings-close" class="icon-btn">✕</button></header>
-    <div id="settings-body"></div>
-  </section>
+  <div id="through" class="hit" hidden></div>
 
   <script src="../shared/channels.js"></script>
   <script src="../shared/geometry.js"></script>
-  <script src="util.js"></script>
-  <script src="altering-hud.js"></script>
-  <script src="gather-panel.js"></script>
-  <script src="alter-panel.js"></script>
-  <script src="craft-panel.js"></script>
-  <script src="settings.js"></script>
-  <script src="item-search.js"></script>
-  <script src="interact.js"></script>
+  <script src="../shared/friendly.js"></script>
+  <script src="../shared/messages.js"></script>
+  <script src="../shared/facilities.js"></script>
+  <script src="../shared/item-look.js"></script>
+  <script src="../shared/job-kinds.js"></script>
+  <script src="../shared/job-text.js"></script>
+  <script src="../shared/match-name.js"></script>
+  <script src="../shared/market-math.js"></script>
+  <script src="../shared/market-groups.js"></script>
+  <script src="../shared/averages.js"></script>
+  <script src="../shared/profit.js"></script>
+  <script src="lib/icons.js"></script>
+  <script src="lib/dom.js"></script>
+  <script src="lib/controls.js"></script>
+  <script src="lib/sheet.js"></script>
+  <script src="state.js"></script>
+  <script src="status.js"></script>
+  <script src="shell.js"></script>
+  <script src="start-sheet.js"></script>
+  <script src="button-sheets.js"></script>
+  <script src="routine-sheets.js"></script>
+  <script src="price-sheet.js"></script>
+  <script src="receipt-sheet.js"></script>
+  <script src="pages/home.js"></script>
+  <script src="pages/market.js"></script>
+  <script src="pages/items.js"></script>
+  <script src="pages/todo.js"></script>
+  <script src="pages/settings.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

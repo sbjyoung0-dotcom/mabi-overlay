@@ -53,17 +53,25 @@ test('poller.refreshNow: 정상 응답이면 onUpdate', async () => {
   assert.equal(updates[0].groups.leather.completed.length, 1);
 });
 
-test('poller: 잠금이 바쁘면 이번 주기를 건너뛴다', async () => {
+test('poller: 바쁘면 주기 확인은 건너뛰고, 꼭 지금 알아야 할 때는 차례를 기다린다', async () => {
   const { spawn, calls } = createFakeSpawn([{ stdout: '{"completedCount":0,"works":[]}' }]);
   const cli = createCli({ cliPath: 'X:\\cli.exe', spawn });
   const lock = createLock();
-  const hold = lock.run(PRIORITY.GATHER, () => new Promise((r) => setTimeout(r, 15)));
-  const poller = createAlteringPoller({ cli, lock, onUpdate: () => {}, onError: () => {} });
+  let tick;
+  const poller = createAlteringPoller({ cli, lock, onUpdate: () => {}, onError: () => {}, setInterval: (fn) => { tick = fn; return 1; }, clearInterval: () => {} });
+  poller.start();
   await poller.refreshNow();
-  assert.equal(calls.length, 0);
+  await new Promise((r) => setTimeout(r, 15));
+  const before = calls.length;
+  let release;
+  const hold = lock.run(PRIORITY.GATHER, () => new Promise((r) => { release = r; }));
+  await tick();
+  assert.equal(calls.length, before);
+  const asked = poller.refreshNow();
+  release();
   await hold;
-  await poller.refreshNow();
-  assert.equal(calls.length, 1);
+  await asked;
+  assert.equal(calls.length, before + 1);
 });
 
 test('poller: 연결 끊김이면 onError', async () => {

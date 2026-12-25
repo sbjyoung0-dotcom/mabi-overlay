@@ -1,28 +1,27 @@
 'use strict';
-const { PRIORITY } = require('./cli-lock');
-const { buildSnapshot, searchItems, locateInSnapshots } = require('./item-search');
+const { listOf } = require('./reader');
+const { buildSnapshot, searchItems, valueItems, locateInSnapshots } = require('./item-search');
 
-// 검색창을 열 때 한 번만 CLI를 부르고(refresh), 타이핑할 때마다는 메모리에서 거른다(search).
-function createItemService({ cli, lock, store, now = Date.now }) {
+const MAX_WORTH_ROWS = 100; // 값어치 목록에 보일 줄 수. 합계는 전부 더한다.
+
+// 찾기 화면을 열 때 한 번만 CLI를 부르고(refresh), 글자를 칠 때마다는 메모리에서 거른다(search).
+function createItemService({ read, store, priceBook, now = Date.now }) {
   let live = null; // { items, job, at }
   let lastKnownJob = null;
 
-  async function refresh() {
-    const { info, items } = await lock.run(PRIORITY.MANUAL, async () => ({
-      info: await cli.run('get_my_info'),
-      items: await cli.run('get_items'),
-    }));
+  const jobOf = (info) => (info.ok && info.body && info.body.EnabledCombatJobDisplayName) || null;
 
+  async function refresh() {
+    const info = await read('get_my_info');
+    const items = await read('get_items');
     if (!items.ok) {
-      const message = items.kind === 'disconnected'
-        ? '게임 연결 없음 — 저장된 기록만 검색합니다'
-        : (items.message || items.error || items.kind);
-      return { ok: false, message, liveJob: live ? live.job : null, refreshedAt: live ? live.at : null, characters: store.all() };
+      const { reason, message } = items;
+      return { ok: false, reason, message, liveJob: live ? live.job : null, refreshedAt: live ? live.at : null, characters: store.all() };
     }
 
-    const job = (info.ok && info.body && info.body.EnabledCombatJobDisplayName) || null;
+    const job = jobOf(info);
     const at = now();
-    live = { items: Array.isArray(items.body) ? items.body : (items.body && items.body.items) || [], job, at };
+    live = { items: listOf(items.body), job, at };
 
     // 직업을 못 읽으면 어느 캐릭터 것인지 알 수 없으므로 저장하지 않는다(남의 칸을 덮어쓰지 않기 위해).
     let characters = store.all();
@@ -31,18 +30,27 @@ function createItemService({ cli, lock, store, now = Date.now }) {
     return { ok: true, liveJob: job, refreshedAt: at, characters };
   }
 
-  function search(query) {
-    const characters = store.all();
+  // 지금 캐릭터의 물건 + 적어 둔 다른 캐릭터들의 물건
+  function owners() {
+    const snapshots = store.all();
     const liveJob = live ? live.job : null;
-    const saved = liveJob ? characters.find((c) => c.job === liveJob) : null;
+    const saved = liveJob ? snapshots.find((c) => c.job === liveJob) : null;
+    return { liveItems: live ? live.items : null, liveJob, liveLabel: saved ? saved.label : null, snapshots };
+  }
+
+  // 모두 팔면 얼마쯤인지, 비싼 것부터
+  async function worth() {
+    const book = await priceBook.load();
+    if (!book.ok) return book;
+    const { rows, ...sum } = valueItems({ ...owners(), priceOf: priceBook.priceOf });
+    return { ok: true, at: book.at, ...sum, rows: rows.slice(0, MAX_WORTH_ROWS) };
+  }
+
+  function search(query) {
+    const who = owners();
+    const { liveJob, snapshots: characters } = who;
     return {
-      results: searchItems({
-        query,
-        liveItems: live ? live.items : null,
-        liveJob,
-        liveLabel: saved ? saved.label : null,
-        snapshots: characters,
-      }),
+      results: searchItems({ query, ...who }).map((r) => ({ ...r, price: priceBook.priceOf(r.displayName) })),
       liveJob,
       // 직업을 못 읽으면 저장도 못 하고, 저장된 다른 기록과 중복될 수 있어 화면에서 알린다.
       jobUnknown: !!live && !liveJob,
@@ -51,18 +59,22 @@ function createItemService({ cli, lock, store, now = Date.now }) {
     };
   }
 
-  // 부족한 재료를 다른 캐릭터가 갖고 있는지 (CLI 추가 호출 없이 저장된 기록만 본다)
-  // 🔍를 연 적이 없으면 live가 비어 있어 현재 직업을 모른다. 그대로 두면 내 캐릭터의
+  // 지금 캐릭터가 쓸 수 있는 전부: 가방 + 개인 창고 + 공용 창고
+  function ownedTotals() {
+    const totals = new Map();
+    for (const i of live ? live.items : []) totals.set(i.DisplayName, (totals.get(i.DisplayName) || 0) + (Number(i.Count) || 0));
+    return totals;
+  }
+
+  // 찾기 화면을 연 적이 없으면 live가 비어 있어 현재 직업을 모른다. 그대로 두면 내 캐릭터의
   // 지난 스냅샷이 "다른 캐릭터가 갖고 있다"로 나오므로, 직업만 가볍게 확인한다.
   async function currentJob() {
     if (live && live.job) return live.job;
-    if (lastKnownJob) return lastKnownJob;
-    const info = await lock.run(PRIORITY.MANUAL, () => cli.run('get_my_info'));
-    const job = (info.ok && info.body && info.body.EnabledCombatJobDisplayName) || null;
-    if (job) lastKnownJob = job;
-    return job;
+    if (!lastKnownJob) lastKnownJob = jobOf(await read('get_my_info'));
+    return lastKnownJob;
   }
 
+  // 부족한 재료를 다른 캐릭터가 갖고 있는지 (저장된 기록만 본다)
   async function locate(names) {
     const snapshots = store.all();
     const job = await currentJob();
@@ -78,10 +90,11 @@ function createItemService({ cli, lock, store, now = Date.now }) {
   return {
     refresh,
     search,
+    worth,
     locate,
+    ownedTotals,
     rename: (job, label) => store.rename(job, label),
     forget: (job) => store.forget(job),
-    characters: () => store.all(),
   };
 }
 

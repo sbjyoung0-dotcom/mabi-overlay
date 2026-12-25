@@ -6,13 +6,13 @@ function findWings(currencies) {
   return c ? c.Amount : null;
 }
 
-// 날개 잔량 + 무게. priority가 없으면 폴링과 같은 취급 — 잠금이 바쁘면(채집/가공 중) null, 호출자는 이전 값을 유지한다.
-// priority를 지정하면(확인창 직전 등) 잠금이 바빠도 차례를 기다렸다가 최신 값을 반환한다.
-async function fetchGameStatus({ cli, lock, priority }) {
-  const job = async () => ({ cur: await cli.run('get_currencies'), inv: await cli.run('get_inventory') });
-  const p = priority !== undefined ? lock.run(priority, job) : lock.tryRun(PRIORITY.POLL, job);
-  if (!p) return null;
-  const { cur, inv } = await p;
+// 날개 잔량 + 무게. 다른 조회와 겹치면 차례를 기다린다.
+// 캐릭터가 긴 일(채집·가공 등)을 하는 중이면 몇 분을 기다려야 하므로 null을 돌려주고, 부른 쪽은 아까 값을 그대로 쓴다.
+// wait: 확인창처럼 꼭 최신 값이 있어야 할 때. 긴 일이 끝날 때까지도 기다린다.
+async function fetchGameStatus({ cli, lock, wait = false }) {
+  if (!wait && lock.isLongBusy()) return null;
+  const { cur, inv } = await lock.run(wait ? PRIORITY.MANUAL : PRIORITY.POLL,
+    async () => ({ cur: await cli.run('get_currencies'), inv: await cli.run('get_inventory') }));
   return {
     wings: cur.ok ? findWings(cur.body) : null,
     weight: inv.ok && inv.body ? { current: inv.body.CurrentInventoryWeightAsDecimal, max: inv.body.MaxInventoryWeightAsDecimal } : null,

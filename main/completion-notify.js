@@ -1,14 +1,11 @@
 'use strict';
 const { isCompleted } = require('./altering');
-const { shouldCollect } = require('./alter-queue');
+const { josa } = require('../shared/friendly');
+const { shouldCollect, clampThreshold } = require('./alter-queue');
 
 // 가공이 끝났는데 자동 재가공이 꺼져 있으면 수령 타이밍을 놓치기 쉽다.
 // 폴링 결과에서 "새로 완료됐고, 자동으로 수령되지도 않을 것"만 골라 Windows 알림을 띄운다.
 const BATCH_THRESHOLD = 3; // 이보다 많은 시설이 한꺼번에 끝나면 알림 하나로 묶는다
-
-function clampThreshold(v) {
-  return Math.max(1, Math.min(7, Number(v) || 1));
-}
 
 function createCompletionNotifier({ notify, getConfig, isAutoPaused = () => false }) {
   let seen = new Set(); // `${시설}\u0000${아이템}` — 완료 상태로 이미 알린 것
@@ -56,11 +53,11 @@ function createCompletionNotifier({ notify, getConfig, isAutoPaused = () => fals
 
     if (cfg.notifyOnComplete === false || fresh.size === 0) return;
     if (fresh.size >= BATCH_THRESHOLD) {
-      notify('가공 완료', `${fresh.size}곳 수령 가능 · ${[...fresh.keys()].join(', ')}`);
+      notify('가공 완료!', `${fresh.size}곳에서 받을 수 있어요: ${[...fresh.keys()].join(', ')}`);
       return;
     }
     for (const [facility, names] of fresh) {
-      notify('가공 완료', `${facility} · ${[...names].join(', ')} 수령 가능`);
+      notify('가공 완료!', `${facility}에서 ${josa([...names].join(', '), '을/를')} 받을 수 있어요`);
     }
   }
 

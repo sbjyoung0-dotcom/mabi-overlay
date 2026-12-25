@@ -7,8 +7,10 @@ const path = require('node:path');
 const { createItemService } = require('../main/item-service');
 const { createItemStore } = require('../main/item-store');
 const { createCli } = require('../main/cli');
-const { createLock } = require('../main/cli-lock');
+const { createLock, PRIORITY } = require('../main/cli-lock');
+const { createReader } = require('../main/reader');
 const { createFakeSpawn } = require('./helpers/fake-spawn');
+const { createFakePrices } = require('./helpers/fake-prices');
 
 function tmpStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mabi-svc-'));
@@ -24,11 +26,12 @@ const okInfo = { stdout: JSON.stringify({ EnabledCombatJobDisplayName: '사제',
 const okItems = { stdout: JSON.stringify(ITEMS) };
 const disconnected = { stdout: '{"pipe":"disconnected","reason":"game_off"}', exitCode: 5 };
 
-function setup(responses, store = tmpStore()) {
+function setup(responses, store = tmpStore(), prices = { '새록 버섯': 10, 통나무: null }) {
   const { spawn, calls } = createFakeSpawn(responses);
   const cli = createCli({ cliPath: 'X:\\cli.exe', spawn });
-  const service = createItemService({ cli, lock: createLock(), store, now: () => 1000 });
-  return { service, calls, store };
+  const lock = createLock();
+  const service = createItemService({ read: createReader({ cli, lock }), store, priceBook: createFakePrices(prices), now: () => 1000 });
+  return { service, calls, store, lock };
 }
 
 test('refresh: 현재 직업으로 스냅샷을 자동 저장한다', async () => {
@@ -56,7 +59,7 @@ test('refresh: 연결이 없으면 실패를 알리고 기존 기록은 지키�
   const { service } = setup([disconnected], store);
   const r = await service.refresh();
   assert.equal(r.ok, false);
-  assert.match(r.message, /게임 연결/);
+  assert.equal(r.reason, 'game_off');
   assert.equal(r.liveJob, null);
   assert.deepEqual(r.characters.map((c) => c.job), ['전사']);
   assert.equal(store.all().length, 1);
@@ -80,6 +83,25 @@ test('search: 새로고침 뒤에는 실시간 + 다른 직업 기록을 합쳐 
   assert.equal(r.results[0].displayName, '새록 버섯');
   assert.equal(r.results[0].total, 400 + 12 + 35);
   assert.deepEqual(r.results[0].sources.map((s) => s.label), ['전사', '사제']);
+});
+
+test('search: 거래소의 가장 싼 값도 함께 준다', async () => {
+  const { service } = setup((command) => (command === 'get_my_info' ? okInfo : okItems));
+  await service.refresh();
+  assert.equal(service.search('버섯').results[0].price, 10);
+  assert.equal(service.search('통나무').results[0].price, null);
+});
+
+test('worth: 모든 캐릭터와 창고에 있는 것의 값어치를 비싼 것부터 준다', async () => {
+  const store = tmpStore();
+  store.save({ job: '전사', label: '전사', savedAt: 500, inventory: { 가죽: 3 }, characterStorage: { '새록 버섯': 1 } });
+  const { service } = setup((command) => (command === 'get_my_info' ? okInfo : okItems), store, { '새록 버섯': 10, 가죽: 2000, 통나무: null });
+  await service.refresh();
+  const r = await service.worth();
+  assert.deepEqual([r.ok, r.at, r.kinds, r.total], [true, 5000, 2, 3 * 2000 + (12 + 400 + 1) * 10]);
+  assert.deepEqual(r.rows.map((x) => [x.displayName, x.total, x.price, x.value]), [['가죽', 3, 2000, 6000], ['새록 버섯', 413, 10, 4130]]);
+  // 공용 창고는 누구의 것도 아니므로 캐릭터 몫에 넣지 않는다
+  assert.deepEqual(r.characters, { 사제: 120, 전사: 6010 });
 });
 
 test('search: 새로고침 전(게임 연결 없음)에도 저장된 기록만으로 검색된다', () => {
@@ -144,7 +166,7 @@ test('search: 이름을 바꾼 현재 캐릭터는 결과에도 바뀐 라벨로
   assert.equal(service.search('새록').results[0].sources[0].label, '사제(본캐)');
 });
 
-test('locate: 🔍를 연 적이 없어도 직업을 조회해 현재 캐릭터를 제외한다', async () => {
+test('locate: 찾기 화면을 연 적이 없어도 직업을 조회해 현재 캐릭터를 제외한다', async () => {
   const store = tmpStore();
   store.save({ job: '사제', label: '사제', savedAt: 1, inventory: { 가죽: 999 }, characterStorage: {} });
   store.save({ job: '전사', label: '전사', savedAt: 2, inventory: { 가죽: 20 }, characterStorage: {} });
@@ -170,4 +192,22 @@ test('locate: 한 번 읽은 직업은 다시 조회하지 않는다', async () 
   await service.locate(['가죽']);
   await service.locate(['가죽']);
   assert.equal(calls.filter((c) => c.command === 'get_my_info').length, 1);
+});
+
+test('ownedTotals: 가방·개인 창고·공용 창고를 모두 더한다', async () => {
+  const { service } = setup((command) => (command === 'get_my_info' ? okInfo : okItems));
+  assert.equal(service.ownedTotals().size, 0);
+  await service.refresh();
+  assert.equal(service.ownedTotals().get('새록 버섯'), 412);
+  assert.equal(service.ownedTotals().get('통나무'), 5);
+});
+
+test('refresh: 캐릭터가 오래 걸리는 일을 하는 중이면 기다리지 않고 busy를 알린다', async () => {
+  const { service, calls, lock } = setup((command) => (command === 'get_my_info' ? okInfo : okItems));
+  let release;
+  const hold = lock.run(PRIORITY.GATHER, () => new Promise((r) => { release = r; }), { long: true });
+  const r = await service.refresh();
+  assert.equal(r.reason, 'busy');
+  assert.equal(calls.length, 0);
+  release(); await hold;
 });

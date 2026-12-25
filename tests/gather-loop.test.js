@@ -1,7 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { interpretGatherResult, createGatherLoop } = require('../main/gather-loop');
+const { STOP_LATER, interpretGatherResult, createGatherLoop } = require('../main/gather-loop');
+const { TEXT } = require('../shared/messages');
 const { createCli } = require('../main/cli');
 const { createLock } = require('../main/cli-lock');
 const { createFakeSpawn } = require('./helpers/fake-spawn');
@@ -17,8 +18,8 @@ test('interpret: completed → continue, gained 누적', () => {
 test('interpret: timeout은 계속, blocked/overweight/stopped는 정지', () => {
   assert.equal(interpretGatherResult({ ok: true, body: { error: 'timeout', gained: 30 } }).action, 'continue');
   const b = interpretGatherResult({ ok: true, body: { error: 'blocked', kind: 'Popup', gained: 0 } });
-  assert.equal(b.action, 'stop'); assert.match(b.message, /Popup/);
-  assert.equal(interpretGatherResult({ ok: true, body: { error: 'overweight', gained: 40 } }).message, '무게 초과');
+  assert.equal(b.action, 'stop'); assert.equal(b.message, TEXT.blocked); assert.equal(b.blockedBy, 'Popup');
+  assert.equal(interpretGatherResult({ ok: true, body: { error: 'overweight', gained: 40 } }).message, TEXT.overweight);
   assert.equal(interpretGatherResult({ ok: true, body: { result: 'stopped', gained: 12 } }).reason, 'stopped');
 });
 
@@ -29,7 +30,7 @@ test('interpret: started는 반복할 수 없으므로 정지', () => {
 });
 
 test('interpret: rejected/disconnected는 정지', () => {
-  assert.equal(interpretGatherResult({ ok: false, kind: 'rejected', error: 'not_enough_currency' }).message, '정령의 날개 부족');
+  assert.equal(interpretGatherResult({ ok: false, kind: 'rejected', error: 'not_enough_currency' }).message, TEXT.not_enough_currency);
   assert.equal(interpretGatherResult({ ok: false, kind: 'disconnected', reason: 'game_off' }).reason, 'disconnected');
 });
 
@@ -67,7 +68,7 @@ test('loop: 첫 호출이 rejected면 0회', async () => {
   const { spawn, calls } = createFakeSpawn([rejected({ error: 'tool_missing', message: 'no tool' })]);
   const cli = createCli({ cliPath: 'X:\\cli.exe', spawn });
   const s = await createGatherLoop({ cli, lock: createLock(), onProgress: () => {} }).start({ displayName: '통나무', repeat: 5 });
-  assert.equal(calls.length, 1); assert.equal(s.reason, 'tool_missing'); assert.equal(s.message, '도구 없음');
+  assert.equal(calls.length, 1); assert.equal(s.reason, 'tool_missing'); assert.equal(s.message, TEXT.tool_missing);
 });
 
 test('loop.stop: stop_action을 즉시 호출하고 다음 회차를 시작하지 않는다', async () => {
@@ -88,7 +89,7 @@ test('loop.stop: stop_action을 즉시 호출하고 다음 회차를 시작하�
   assert.deepEqual(calls.map((c) => c.command), ['execute_gathering', 'stop_action']);
 });
 
-test('loop.stop: stop_action 거부되면 false 반환, 진행 이벤트에 실패 메시지', async () => {
+test('loop.stop: stop_action이 거부되면 지금 것까지만 하고 멈춘다고 알린다', async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
   const { spawn, calls } = createFakeSpawn((command) => (command === 'execute_gathering'
@@ -104,7 +105,7 @@ test('loop.stop: stop_action 거부되면 false 반환, 진행 이벤트에 실�
   assert.equal(stopped, false);
   const stoppingEvent = events.find((e) => e.status === 'stopping' && e.lastMessage);
   assert(stoppingEvent);
-  assert.match(stoppingEvent.lastMessage, /중지 요청 실패/);
+  assert.equal(stoppingEvent.lastMessage, STOP_LATER);
   release();
   const s = await done;
   assert.equal(s.reason, 'user_stop');

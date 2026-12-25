@@ -39,3 +39,22 @@ test('run: 작업이 던져도 다음 작업은 계속', async () => {
   await assert.rejects(lock.run(PRIORITY.MANUAL, async () => { throw new Error('boom'); }), /boom/);
   assert.equal(await lock.run(PRIORITY.MANUAL, async () => 'ok'), 'ok');
 });
+
+test('isLongBusy: 캐릭터가 움직이는 일이 돌거나 먼저 실행될 예정이면 true', async () => {
+  const lock = createLock();
+  assert.equal(lock.isLongBusy(), false);
+  const poll = lock.run(PRIORITY.POLL, () => sleep(10));
+  assert.equal(lock.isLongBusy(), false); // 짧은 조회는 기다릴 만하다
+  const long = lock.run(PRIORITY.MANUAL, () => sleep(10), { long: true });
+  assert.equal(lock.isLongBusy(), true);
+  await Promise.all([poll, long]);
+  assert.equal(lock.isLongBusy(), false);
+});
+
+test('isLongBusy: 자동 작업은 직접 부탁한 조회보다 뒤에 서므로 기다릴 필요가 없다', async () => {
+  const lock = createLock();
+  const poll = lock.run(PRIORITY.POLL, () => sleep(10));
+  const auto = lock.run(PRIORITY.AUTO, () => sleep(1), { long: true });
+  assert.equal(lock.isLongBusy(), false);
+  await Promise.all([poll, auto]);
+});

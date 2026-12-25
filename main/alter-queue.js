@@ -1,34 +1,19 @@
 'use strict';
 const { PRIORITY } = require('./cli-lock');
 const { isCompleted } = require('./altering');
-
-const WINGS_PER_CALL = 5;
-
-const REJECT_MESSAGES = {
-  not_enough_ingredient: '재료 부족', not_available: '지금은 가공할 수 없음', not_enough_currency: '정령의 날개 부족', disconnected: '게임 연결 끊김',
-  // 게임 업데이트로 추가된 코드 (이전에는 not_available로 왔다)
-  queue_full: '가공 큐가 가득 참 — 완료된 가공을 먼저 수령하세요',
-  requires_user_interaction: '게임에서 직접 시작해야 하는 레시피', insufficient_facility_level: '시설 레벨 부족',
-  ingredient_locked: '재료 잠김', insufficient_transfer_cost: '이송 비용 부족', blocked: '게임 화면 확인 필요',
-  not_in_field: '필드가 아님', overweight: '무게 초과', facility_not_found: '시설 없음', not_found: '레시피 없음',
-  no_completed_work_at_facility: '해당 시설에 완료된 가공 없음', not_completed_yet: '아직 완료되지 않음',
-  no_altering: '가공 중인 작업 없음', timeout: '응답 시간 초과', canceled: '취소됨', cost_payment_failed: '날개 결제 실패',
-  unknown_command: '게임이 이 명령을 지원하지 않습니다 — 게임 업데이트 확인',
-};
+const { STOP_LATER } = require('./gather-loop');
+const { isForNow } = require('./reasons');
+const { explain } = require('../shared/messages');
+const { WINGS_PER_CALL } = require('../shared/job-kinds');
 
 // execute_altering / complete_altering_work 결과 해석
-// 모르는 코드가 와도 CLI의 영어 문장을 그대로 띄우지 않는다. 코드만 한글 틀에 담아 보여준다.
-function describe(reason) {
-  return REJECT_MESSAGES[reason] || `처리 실패 (${reason})`;
-}
-
 function interpretAlterResult(r) {
-  if (!r.ok) {
-    const reason = r.error || r.kind;
-    return { ok: false, reason, message: describe(reason) };
-  }
+  const fail = (reason, extra) => ({ ok: false, reason, message: explain(reason), ...extra });
+  if (!r.ok) return fail(r.error || r.kind);
   const b = r.body || {};
-  if (b.error) return { ok: false, reason: b.error, message: describe(b.error), cost: b.cost };
+  if (b.error) return fail(b.error, { cost: b.cost });
+  // 시설로 가는 길에 게임에서 멈추면 오류 없이 이 결과가 온다. 맡기거나 받은 것이 아니다.
+  if (b.result === 'stopped_by_user') return fail('stopped_by_user', { cost: b.cost });
   return { ok: true, result: b.result, cost: b.cost, collected: b.collected };
 }
 
@@ -56,51 +41,86 @@ function addAutoSpent(config, amount, nowMs) {
   return next;
 }
 
-function createAlterQueue({ cli, lock, config, onProgress = () => {}, onAutoEvent = () => {}, now = Date.now, retryMs = 60_000, maxFailures = 3 }) {
+function createAlterQueue({
+  cli, lock, config, onProgress = () => {}, onCollect = () => {}, onAutoEvent = () => {},
+  now = Date.now, retryMs = 60_000, maxFailures = 3,
+}) {
   let autoPaused = false;
-  let autoBusy = false;
+  let active = null; // 지금 하는 일 { auto, stopRequested, tell } — 맡기기·받기·자동 중 하나만
   const itemState = {}; // displayName → { failures, retryAfter }
 
-  async function enqueue({ displayName, count }) {
-    let registered = 0; let stoppedReason = null; let stoppedMessage = null; let lastCost = null;
-    onProgress({ running: true, displayName, count, registered });
-    await lock.run(PRIORITY.MANUAL, async () => {
-      for (let i = 0; i < count; i++) {
-        const it = interpretAlterResult(await cli.run('execute_altering', { displayName }));
-        if (!it.ok) { stoppedReason = it.reason; stoppedMessage = it.message; break; }
-        registered++;
-        lastCost = it.cost || lastCost;
-        onProgress({ running: true, displayName, count, registered });
-      }
-    });
-    const summary = { running: false, displayName, count, registered, stoppedReason, stoppedMessage, lastCost };
-    onProgress(summary);
-    return summary;
+  // 한 번에 하나만 돌게 하고, 멈추기 요청을 받을 자리를 만든다.
+  async function track(job, work) {
+    active = job;
+    try { return await work(job); } finally { active = null; }
   }
 
-  function failItem(displayName, message) {
+  async function enqueue({ displayName, count }) {
+    if (active) throw new Error('already running');
+    let registered = 0; let stoppedReason = null; let stoppedMessage = null; let lastCost = null;
+    const tell = (extra) => onProgress({ running: true, displayName, count, registered, ...extra });
+    return track({ stopRequested: false, tell }, async (job) => {
+      tell();
+      await lock.run(PRIORITY.MANUAL, async () => {
+        for (let i = 0; i < count; i++) {
+          if (job.stopRequested) { stoppedReason = 'user_stop'; break; }
+          const it = interpretAlterResult(await cli.run('execute_altering', { displayName }));
+          if (!it.ok) {
+            stoppedReason = job.stopRequested ? 'user_stop' : it.reason;
+            stoppedMessage = job.stopRequested ? null : it.message;
+            break;
+          }
+          registered++;
+          lastCost = it.cost || lastCost;
+          tell();
+        }
+      }, { long: true });
+      const summary = { running: false, displayName, count, registered, stoppedReason, stoppedMessage, lastCost };
+      onProgress(summary);
+      return summary;
+    });
+  }
+
+  // 시설 한 곳에서 다 된 것을 모두 받는다. displayName은 어느 시설인지 고르는 데만 쓰인다.
+  async function collect({ displayName }) {
+    if (active) throw new Error('already running');
+    const tell = (extra) => onCollect({ running: true, displayName, ...extra });
+    return track({ stopRequested: false, tell }, async (job) => {
+      tell();
+      const it = interpretAlterResult(await lock.run(
+        PRIORITY.MANUAL, () => (job.stopRequested ? { kind: 'user_stop' } : cli.run('complete_altering_work', { displayName })), { long: true },
+      ));
+      const stopped = job.stopRequested && !it.ok ? { reason: 'user_stop', message: '' } : {};
+      const summary = { running: false, displayName, ...it, ...stopped };
+      onCollect(summary);
+      return summary;
+    });
+  }
+
+  // 여러 번 실패하면 자동을 끈다. 껐는지를 돌려준다.
+  // 던전 안에 있는 것처럼 지금만 안 되는 것은 세지 않는다 — 던전을 도는 동안 자동이 꺼지면 안 된다.
+  function failItem(displayName, { reason, message }, kind) {
     const s = itemState[displayName] || { failures: 0, retryAfter: 0 };
-    s.failures += 1;
+    if (!isForNow(reason, kind)) s.failures += 1;
     s.retryAfter = now() + retryMs;
     itemState[displayName] = s;
-    if (s.failures >= maxFailures) {
-      const favs = config.get().alterFavorites.map((f) => (f.displayName === displayName ? { ...f, autoRequeue: false } : f));
-      config.set({ alterFavorites: favs });
-      s.failures = 0;
-      onAutoEvent({ type: 'disabled', displayName, message });
-    } else {
+    if (s.failures < maxFailures) {
       onAutoEvent({ type: 'paused', displayName, message, retryAfter: s.retryAfter });
+      return false;
     }
+    const favs = config.get().alterFavorites.map((f) => (f.displayName === displayName ? { ...f, autoRequeue: false } : f));
+    config.set({ alterFavorites: favs });
+    s.failures = 0;
+    onAutoEvent({ type: 'disabled', displayName, message });
+    return true;
   }
 
-  // 폴링 결과에서 자동 재가공 대상(완료 + 토글 켜짐)을 골라 시설 단위로 한 번만 수령 → 아이템별로 같은 수만큼 재등록
-  async function handleWorksUpdate(update) {
-    if (autoPaused || autoBusy) return;
-    const autoFavorites = config.get().alterFavorites.filter((f) => f.autoRequeue);
-    const favByName = new Map(autoFavorites.map((f) => [f.displayName, f]));
-    if (favByName.size === 0) return;
+  // 폴링 결과에서 자동으로 받을 시설을 고른다 → [{ 아이템 이름: 완료 건수 }]
+  function pickAutoTargets(update) {
+    const favByName = new Map(config.get().alterFavorites.filter((f) => f.autoRequeue).map((f) => [f.displayName, f]));
+    if (favByName.size === 0) return [];
     const t = now();
-    const groupTargets = [];
+    const targets = [];
     for (const g of Object.values(update.groups)) {
       const items = {};
       for (const w of g.completed) {
@@ -109,8 +129,7 @@ function createAlterQueue({ cli, lock, config, onProgress = () => {}, onAutoEven
         if (s && s.retryAfter > t) continue;
         items[w.DisplayName] = (items[w.DisplayName] || 0) + 1;
       }
-      if (Object.keys(items).length === 0) continue;
-      // 같은 그룹(시설) 안에서 대상 아이템의 미완료 건수 — 더 완료될 게 남았는지 판단
+      // 같은 시설 안에서 대상 아이템의 미완료 건수 — 더 완료될 게 남았는지 판단
       const pending = {};
       for (const w of g.works) {
         if (isCompleted(w) || !items[w.DisplayName]) continue;
@@ -119,57 +138,95 @@ function createAlterQueue({ cli, lock, config, onProgress = () => {}, onAutoEven
       const triggered = Object.entries(items).some(([name, k]) => shouldCollect({
         completed: k, pending: pending[name] || 0, threshold: clampThreshold(favByName.get(name).collectThreshold),
       }));
-      if (triggered) groupTargets.push(items);
+      if (triggered) targets.push(items);
     }
-    if (groupTargets.length === 0) return;
-    autoBusy = true;
-    try {
+    return targets;
+  }
+
+  // 자동: 시설 단위로 한 번만 받고 → 아이템별로 같은 수만큼 다시 맡긴다
+  async function handleWorksUpdate(update) {
+    if (autoPaused || active) return;
+    const targets = pickAutoTargets(update);
+    if (targets.length === 0) return;
+
+    const done = { collected: 0, requeued: 0, problems: [] };
+    const problem = (displayName, message, disabled = false) => done.problems.push({ displayName, message, disabled });
+    let current = {};
+    const tell = (extra) => onAutoEvent({ type: 'stopping', ...current, ...extra });
+
+    await track({ auto: true, stopRequested: false, tell }, async (job) => {
+      // 게임에서 직접 멈췄다면 캐릭터가 다시 움직이지 않게 자동 전체를 쉰다.
+      const isStopped = (it) => {
+        if (!it.ok && it.reason === 'stopped_by_user') { job.stopRequested = true; autoPaused = true; }
+        return job.stopRequested;
+      };
       await lock.run(PRIORITY.AUTO, async () => {
-        for (const items of groupTargets) {
+        for (const items of targets) {
+          if (job.stopRequested) return;
           const names = Object.keys(items);
-          const firstName = names[0];
           const totalCount = names.reduce((sum, n) => sum + items[n], 0);
-          onAutoEvent({ type: 'collecting', displayName: firstName, count: totalCount });
+          current = { displayName: names[0], count: totalCount };
+          onAutoEvent({ type: 'collecting', ...current });
           // 시설 단위로 한 번만 수령 — 같은 시설의 다른 아이템까지 함께 수령된다
-          const col = interpretAlterResult(await cli.run('complete_altering_work', { displayName: firstName }));
+          const col = interpretAlterResult(await cli.run('complete_altering_work', { displayName: names[0] }));
           if (!col.ok) {
+            if (isStopped(col)) return;
             if (col.reason === 'no_completed_work_at_facility') {
               // 다른 곳(수동/타 도구)이 이미 수령했다는 뜻 — 실패로 세지 않는다
-              onAutoEvent({ type: 'skipped', displayName: firstName, message: col.message });
+              onAutoEvent({ type: 'skipped', displayName: names[0], message: col.message });
               continue;
             }
-            for (const name of names) failItem(name, col.message);
+            for (const name of names) problem(name, col.message, failItem(name, col, 'collect'));
             continue;
           }
+          done.collected += Number(col.collected) || totalCount;
           for (const [displayName, count] of Object.entries(items)) {
             let ok = true;
             for (let i = 0; i < count; i++) {
+              if (job.stopRequested) return;
               const it = interpretAlterResult(await cli.run('execute_altering', { displayName }));
               if (!it.ok) {
-                // 큐가 가득 찬 건 일시적이다(수령하면 풀린다) → 실패로 세어 자동 재가공을 끄지 않는다.
-                if (it.reason === 'queue_full') onAutoEvent({ type: 'skipped', displayName, message: it.message });
-                else failItem(displayName, it.message);
+                if (isStopped(it)) return;
+                // 시설이 가득 찬 건 일시적이다(받으면 풀린다) → 실패로 세어 자동을 끄지 않는다.
+                if (it.reason === 'queue_full') { onAutoEvent({ type: 'skipped', displayName, message: it.message }); problem(displayName, it.message); }
+                else problem(displayName, it.message, failItem(displayName, it, 'alter'));
                 ok = false;
                 break;
               }
+              done.requeued += 1;
               const autoSpentWings = addAutoSpent(config, WINGS_PER_CALL, now());
-              onAutoEvent({ type: 'requeued', displayName, index: i + 1, count, autoSpentWings });
+              current = { displayName, index: i + 1, count };
+              onAutoEvent({ type: 'requeued', ...current, autoSpentWings });
             }
             if (ok) itemState[displayName] = { failures: 0, retryAfter: 0 };
           }
         }
-      });
-    } finally {
-      autoBusy = false;
-    }
+      }, { long: true });
+    });
+    onAutoEvent({ type: 'finished', ...done, autoPaused });
+  }
+
+  // 지금 하는 일을 멈춘다. 자동으로 하던 일이면 자동도 쉰다(그러지 않으면 곧바로 다시 움직인다).
+  async function stop() {
+    if (!active) return false;
+    const job = active;
+    job.stopRequested = true;
+    if (job.auto) autoPaused = true;
+    job.tell({ stopping: true });
+    const r = await cli.run('stop_action');
+    if (!r.ok && active === job) job.tell({ stopping: true, note: STOP_LATER });
+    return r.ok;
   }
 
   return {
     enqueue,
+    collect,
     handleWorksUpdate,
+    stop,
+    isRunning: () => active !== null,
     pauseAuto: (v) => { autoPaused = !!v; },
     isAutoPaused: () => autoPaused,
   };
 }
 
-module.exports = { WINGS_PER_CALL, interpretAlterResult, addAutoSpent, shouldCollect, createAlterQueue };
+module.exports = { interpretAlterResult, addAutoSpent, clampThreshold, shouldCollect, createAlterQueue };

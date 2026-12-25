@@ -1,15 +1,16 @@
 'use strict';
 const fs = require('node:fs');
+const path = require('node:path');
 const childProcess = require('node:child_process');
 
-const DEFAULT_PATHS = [
-  'C:\\Nexon\\MabinogiMobile\\MabinogiMobile_CLI.exe',
-  'D:\\Nexon\\MabinogiMobile\\MabinogiMobile_CLI.exe',
-  'E:\\Nexon\\MabinogiMobile\\MabinogiMobile_CLI.exe',
-];
+const CLI_NAME = 'MabinogiMobile_CLI.exe';
+const DEFAULT_PATHS = ['C', 'D', 'E'].map((drive) => `${drive}:\\Nexon\\MabinogiMobile\\${CLI_NAME}`);
 
+// 게임은 AI 커넥터를 켤 때 설치 폴더를 PATH에 등록한다 → 다른 폴더에 설치했어도 찾을 수 있다.
 function findCliPath({ env = process.env, exists = fs.existsSync } = {}) {
-  const candidates = [env.MABINOGI_CLI_PATH, ...DEFAULT_PATHS].filter(Boolean);
+  const fromPath = String(env.PATH || '').split(';').map((dir) => dir.replace(/"/g, '').trim()).filter(Boolean)
+    .map((dir) => path.win32.join(dir, CLI_NAME));
+  const candidates = [env.MABINOGI_CLI_PATH, ...DEFAULT_PATHS, ...fromPath].filter(Boolean);
   return candidates.find((p) => exists(p)) || null;
 }
 
@@ -51,19 +52,23 @@ function classify(exitCode, parsed) {
   return { ok: true, kind: 'ok', exitCode, status, body };
 }
 
-function createCli({ cliPath, spawn = childProcess.spawn } = {}) {
+// locate: 경로를 아직 모를 때 다시 찾는 함수. 오버레이를 켜 둔 채 게임을 설치해도 껐다 켤 필요가 없다.
+function createCli({ cliPath = null, locate = () => null, spawn = childProcess.spawn } = {}) {
   let current = null; // 지금 실행 중인 자식 프로세스. 종료 시 killCurrent()로 정리한다.
+  let known = cliPath;
+  const resolvePath = () => { if (!known) known = locate(); return known; };
 
   function run(command, body) {
     return new Promise((resolve) => {
-      if (!cliPath) { resolve({ ok: false, kind: 'cli_missing', exitCode: null, body: null }); return; }
+      const file = resolvePath();
+      if (!file) { resolve({ ok: false, kind: 'cli_missing', exitCode: null, body: null }); return; }
       const args = [command];
       const encoded = encodeBody(body);
       if (encoded !== undefined) args.push(encoded);
       let child;
       try {
         // stderr는 읽지 않고 버린다 — 파이프가 가득 차 자식이 블록되는 것을 막는다.
-        child = spawn(cliPath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+        child = spawn(file, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
       } catch (err) {
         resolve({ ok: false, kind: 'cli_missing', exitCode: null, body: null, message: err.message });
         return;
@@ -88,7 +93,7 @@ function createCli({ cliPath, spawn = childProcess.spawn } = {}) {
     try { current.kill(); } catch { /* 이미 종료됐거나 kill 실패 — 무시 */ }
   }
 
-  return { run, cliPath, killCurrent };
+  return { run, killCurrent, get cliPath() { return resolvePath(); } };
 }
 
 module.exports = { DEFAULT_PATHS, findCliPath, encodeBody, parseStdout, classify, createCli };

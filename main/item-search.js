@@ -1,4 +1,5 @@
 'use strict';
+const { matchName } = require('../shared/match-name');
 
 // get_items는 접속 중인 캐릭터 기준으로 가방(inventory), 그 캐릭터 창고(character_storage),
 // 공용 계정 창고(account_storage)를 한 번에 준다. 계정 창고는 모든 캐릭터가 공유하므로
@@ -25,10 +26,8 @@ function buildSnapshot({ items, job, label, savedAt }) {
   return { job, label: label || job, savedAt, inventory, characterStorage };
 }
 
-function searchItems({ query, liveItems, liveJob, liveLabel, snapshots }) {
-  const q = String(query || '').trim().toLowerCase();
-  if (!q) return [];
-
+// 이름마다 한 줄: 모두 몇 개이고, 누가 어디에 갖고 있는지
+function collectRows({ matches, liveItems, liveJob, liveLabel, snapshots }) {
   const live = splitByLocation(liveItems);
   // 현재 접속 중인 직업은 실시간 값이 우선이므로 그 직업의 스냅샷은 버린다.
   const others = (snapshots || []).filter((s) => s && s.job !== liveJob);
@@ -38,7 +37,6 @@ function searchItems({ query, liveItems, liveJob, liveLabel, snapshots }) {
     if (!rows.has(name)) rows.set(name, { displayName: name, total: 0, account: 0, sources: [] });
     return rows.get(name);
   };
-  const matches = (name) => name.toLowerCase().includes(q);
 
   for (const [name, count] of Object.entries(live.accountStorage)) {
     if (!matches(name)) continue;
@@ -74,10 +72,27 @@ function searchItems({ query, liveItems, liveJob, liveLabel, snapshots }) {
   }
 
   const result = [...rows.values()].filter((r) => r.total > 0);
-  // 보유량이 많은 것부터, 같으면 이름순
-  result.sort((a, b) => b.total - a.total || a.displayName.localeCompare(b.displayName, 'ko'));
   for (const row of result) row.sources.sort((a, b) => b.subtotal - a.subtotal || a.label.localeCompare(b.label, 'ko'));
   return result;
+}
+
+const byName = (a, b) => a.displayName.localeCompare(b.displayName, 'ko');
+
+// 보유량이 많은 것부터, 같으면 이름순
+function searchItems({ query, ...owners }) {
+  if (!String(query || '').trim()) return [];
+  return collectRows({ ...owners, matches: (name) => matchName(name, query) }).sort((a, b) => b.total - a.total || byName(a, b));
+}
+
+// 지금 거래소의 가장 싼 값으로 어림한 값어치. 값이 없는 물건(거래 불가, 파는 사람 없음)은 뺀다.
+// characters: 직업 → 그 캐릭터의 가방과 개인 창고에 든 것의 값어치
+function valueItems({ priceOf, ...owners }) {
+  const rows = collectRows({ ...owners, matches: (name) => priceOf(name) !== null })
+    .map((r) => ({ ...r, price: priceOf(r.displayName), value: priceOf(r.displayName) * r.total }))
+    .sort((a, b) => b.value - a.value || byName(a, b));
+  const characters = {};
+  for (const r of rows) for (const s of r.sources) characters[s.job] = (characters[s.job] || 0) + r.price * s.subtotal;
+  return { total: rows.reduce((sum, r) => sum + r.value, 0), kinds: rows.length, rows, characters };
 }
 
 // 재료 이름 목록을 받아 "다른 캐릭터 중 누가 갖고 있는지"를 찾는다.
@@ -99,4 +114,4 @@ function locateInSnapshots({ names, snapshots, excludeJob }) {
   return out;
 }
 
-module.exports = { splitByLocation, buildSnapshot, searchItems, locateInSnapshots };
+module.exports = { splitByLocation, buildSnapshot, searchItems, valueItems, locateInSnapshots };

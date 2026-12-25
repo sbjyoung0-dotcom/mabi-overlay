@@ -1,15 +1,6 @@
 'use strict';
 const { PRIORITY } = require('./cli-lock');
-
-// MoFo와 같은 6개 시설 분류. keywords는 FacilityName(없으면 DisplayName)에 부분 일치.
-const FACILITIES = [
-  { key: 'metal', name: '금속 가공 시설', short: '금속', color: '#94a3b8', keywords: ['금속'] },
-  { key: 'wood', name: '목재 가공 시설', short: '목재', color: '#a16207', keywords: ['목재', '나무'] },
-  { key: 'leather', name: '가죽 가공 시설', short: '가죽', color: '#c2410c', keywords: ['가죽'] },
-  { key: 'cloth', name: '옷감 가공 시설', short: '옷감', color: '#7c3aed', keywords: ['옷감', '직물', '천 '] },
-  { key: 'medicine', name: '약품 가공 시설', short: '약품', color: '#16a34a', keywords: ['약품', '포자', '진액', '연금'] },
-  { key: 'food', name: '식재료 가공 시설', short: '식재료', color: '#fbbf24', keywords: ['식재료', '요리', '음식'] },
-];
+const { FACILITIES } = require('../shared/facilities');
 
 function isCompleted(w) { return w.IsCompleted === true || w.State === 'Completed'; }
 
@@ -36,12 +27,14 @@ function createAlteringPoller({ cli, lock, intervalMs = 3000, onUpdate, onError,
   let timer = null;
   let running = false;
 
-  async function poll() {
+  // 주기 확인은 CLI가 바쁘면 건너뛴다. 꼭 지금 알아야 할 때(now)는 차례를 기다린다.
+  async function poll({ now = false } = {}) {
     if (running) return;
     running = true;
     try {
-      const p = lock.tryRun(PRIORITY.POLL, () => cli.run('get_altering_works'));
-      if (!p) return; // CLI 사용 중 → 이번 주기 건너뜀
+      const ask = () => cli.run('get_altering_works');
+      const p = now ? lock.run(PRIORITY.POLL, ask) : lock.tryRun(PRIORITY.POLL, ask);
+      if (!p) return;
       const r = await p;
       if (r.ok && r.body && Array.isArray(r.body.works)) {
         onUpdate({ completedCount: r.body.completedCount || 0, works: r.body.works, groups: groupWorks(r.body.works), fetchedAt: Date.now() });
@@ -54,9 +47,9 @@ function createAlteringPoller({ cli, lock, intervalMs = 3000, onUpdate, onError,
   }
 
   return {
-    start() { if (!timer) { timer = si(poll, intervalMs); poll(); } },
+    start() { if (!timer) { timer = si(() => poll(), intervalMs); poll({ now: true }); } },
     stop() { if (timer) { ci(timer); timer = null; } },
-    refreshNow: poll,
+    refreshNow: () => poll({ now: true }),
   };
 }
 

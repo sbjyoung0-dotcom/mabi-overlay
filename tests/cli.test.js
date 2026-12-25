@@ -116,3 +116,21 @@ test('killCurrent: 실행 중인 게 없으면 아무 일도 하지 않는다', 
   const cli = createCli({ cliPath: 'X:\\cli.exe', spawn: () => { throw new Error('spawn이 호출되면 안 된다'); } });
   assert.doesNotThrow(() => cli.killCurrent());
 });
+
+test('findCliPath: 다른 폴더에 설치했어도 PATH에서 찾는다', () => {
+  const target = 'F:\\Games\\Mabi\\MabinogiMobile_CLI.exe';
+  const env = { PATH: 'C:\\Windows;"F:\\Games\\Mabi";' };
+  assert.equal(findCliPath({ env, exists: (p) => p === target }), target);
+  assert.equal(findCliPath({ env, exists: () => false }), null);
+});
+
+test('createCli: 경로를 모르면 부를 때마다 다시 찾는다 (켜 둔 채 게임을 설치해도 된다)', async () => {
+  let installed = null;
+  const { spawn, calls } = createFakeSpawn([{ stdout: '{"pipe":"connected"}' }]);
+  const cli = createCli({ locate: () => installed, spawn });
+  assert.equal((await cli.run('status')).kind, 'cli_missing');
+  assert.equal(cli.cliPath, null);
+  installed = 'X:\\cli.exe';
+  assert.equal((await cli.run('status')).ok, true);
+  assert.equal(calls[0].file, 'X:\\cli.exe');
+});

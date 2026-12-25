@@ -19,7 +19,8 @@ test('새로 완료된 시설이 생기면 알린다', () => {
   const { n, shown } = setup();
   n.handleWorksUpdate(update([work('상급 가죽', '가죽 가공 시설', true)]));
   assert.equal(shown.length, 1);
-  assert.match(shown[0][0], /가공 완료/);
+  assert.equal(shown[0][0], '가공 완료!');
+  assert.equal(shown[0][1], '가죽 가공 시설에서 상급 가죽을 받을 수 있어요');
   assert.match(shown[0][1], /가죽 가공 시설/);
   assert.match(shown[0][1], /상급 가죽/);
 });
